@@ -10,12 +10,24 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.security.Security;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
  * Scrapes publicly accessible pages from the WCE website using Jsoup.
  * Extracts clean, structured text suitable for embedding.
+ *
+ * <p>Also provides:
+ * <ul>
+ *   <li>{@link #inferCategory(String)} — maps a URL to a broad topic category.</li>
+ *   <li>{@link #inferDepartment(String)} — maps a URL to a department abbreviation.</li>
+ *   <li>{@link #crawlFromSeed(String, int)} — BFS crawler that discovers additional pages.</li>
+ * </ul>
  */
 @Service
 public class WebScraperService {
@@ -32,7 +44,7 @@ public class WebScraperService {
     }
 
     private static final Logger log = LoggerFactory.getLogger(WebScraperService.class);
-    private static final String BASE_URL = "https://walchandsangli.ac.in";
+    static final String BASE_URL = "https://walchandsangli.ac.in";
     private static final int TIMEOUT_MS = 15_000;
 
     private static final Set<String> REMOVE_SELECTORS = Set.of(
@@ -54,6 +66,48 @@ public class WebScraperService {
     private static final String[] CONTAINER_SELECTORS = {
             "main", ".site-content", "article", "#content", ".elementor"
     };
+
+    // ── URL patterns → category ──────────────────────────────────────────
+    private static final Map<String, String> CATEGORY_PATTERNS = Map.ofEntries(
+            Map.entry("/admissions",            "Admissions"),
+            Map.entry("/post-graduate",         "Admissions"),
+            Map.entry("/department-of-",        "Department"),
+            Map.entry("/student-careers",       "Placement"),
+            Map.entry("/campus-life",           "Campus Life"),
+            Map.entry("/research-development",  "Research"),
+            Map.entry("/about",                 "About"),
+            Map.entry("/anti-ragging",          "Policy"),
+            Map.entry("/alumni",                "Alumni"),
+            Map.entry("/master-of-business",    "Programme"),
+            Map.entry("/bachelor-of-design",    "Programme"),
+            Map.entry("/integrated-b-tech",     "Programme"),
+            Map.entry("/communication",         "Contact"),
+            Map.entry("/academics",             "Academics"),
+            Map.entry("/exam",                  "Examination"),
+            Map.entry("/examination",           "Examination"),
+            Map.entry("/notice",                "Notices"),
+            Map.entry("/circular",              "Circulars")
+    );
+
+    // ── URL patterns → department abbreviation ───────────────────────────
+    private static final Map<String, String> DEPARTMENT_PATTERNS = Map.ofEntries(
+            Map.entry("/department-of-computer-engineering",                       "CE"),
+            Map.entry("/department-of-information-technology",                     "IT"),
+            Map.entry("/department-of-electrical-engg",                            "Electrical"),
+            Map.entry("/department-of-electronics-engg",                           "Electronics"),
+            Map.entry("/department-of-mechanical-engineering",                     "Mechanical"),
+            Map.entry("/department-of-civil-engineering",                          "Civil"),
+            Map.entry("/department-of-artificial-intelligence-and-machine-learning", "AI&ML")
+    );
+
+    // ── URL path segments to skip during BFS crawl ──────────────────────
+    private static final Set<String> CRAWL_SKIP_PATTERNS = Set.of(
+            "/wp-admin", "/wp-login", "/wp-json", "/wp-content",
+            "/feed", "/sitemap", "/xmlrpc",
+            "#", "mailto:", "tel:", "javascript:",
+            ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg",
+            ".zip", ".rar", ".exe", ".mp4", ".mp3"
+    );
 
     /* ─── Scraped-page value object ────────────────────────────────────── */
 
@@ -169,7 +223,98 @@ public class WebScraperService {
         );
     }
 
+    /**
+     * BFS crawler starting from {@code seedPath}.
+     *
+     * <p>Fetches each page, collects all internal links whose paths have not
+     * been visited yet and are not on the skip-list, and enqueues them until
+     * either the queue is exhausted or {@code maxPages} have been collected.
+     *
+     * @param seedPath relative path (e.g. {@code "/"}) or full URL
+     * @param maxPages hard upper bound on discovered page count
+     * @return ordered list of absolute URLs ready to pass to {@link #scrapePage}
+     */
+    public List<String> crawlFromSeed(String seedPath, int maxPages) {
+        String seedUrl = seedPath.startsWith("http") ? seedPath : BASE_URL + seedPath;
+        Set<String> visited = new LinkedHashSet<>();
+        Deque<String> queue = new ArrayDeque<>();
+        queue.add(seedUrl);
+
+        while (!queue.isEmpty() && visited.size() < maxPages) {
+            String current = queue.poll();
+            if (visited.contains(current)) continue;
+
+            try {
+                Document doc = Jsoup.connect(current)
+                        .userAgent("WCE-SmartBot/1.0 (Educational Chatbot)")
+                        .timeout(TIMEOUT_MS)
+                        .followRedirects(true)
+                        .get();
+
+                visited.add(current);
+                log.debug("Crawled [{}/{}]: {}", visited.size(), maxPages, current);
+
+                for (Element link : doc.select("a[href]")) {
+                    String href = link.attr("abs:href");
+                    if (isEligibleLink(href) && !visited.contains(href)) {
+                        queue.add(href);
+                    }
+                }
+
+                // polite delay
+                Thread.sleep(300);
+
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Exception e) {
+                log.warn("Crawl skip {}: {}", current, e.getMessage());
+            }
+        }
+
+        log.info("Crawl complete: {} pages discovered from {}", visited.size(), seedUrl);
+        return new ArrayList<>(visited);
+    }
+
+    /**
+     * Infers a broad topic category from a URL.
+     * Returns {@code "General"} when no pattern matches.
+     */
+    public String inferCategory(String url) {
+        if (url == null) return "General";
+        String lower = url.toLowerCase();
+        for (Map.Entry<String, String> entry : CATEGORY_PATTERNS.entrySet()) {
+            if (lower.contains(entry.getKey())) return entry.getValue();
+        }
+        return "General";
+    }
+
+    /**
+     * Infers a department abbreviation from a URL.
+     * Returns {@code "General"} when the URL is not department-specific.
+     */
+    public String inferDepartment(String url) {
+        if (url == null) return "General";
+        String lower = url.toLowerCase();
+        for (Map.Entry<String, String> entry : DEPARTMENT_PATTERNS.entrySet()) {
+            if (lower.contains(entry.getKey())) return entry.getValue();
+        }
+        return "General";
+    }
+
     /* ─── Internals ────────────────────────────────────────────────────── */
+
+    private boolean isEligibleLink(String href) {
+        if (href == null || href.isBlank()) return false;
+        // Must belong to the WCE domain
+        if (!href.startsWith(BASE_URL)) return false;
+        // Strip skip patterns
+        String lower = href.toLowerCase();
+        for (String skip : CRAWL_SKIP_PATTERNS) {
+            if (lower.contains(skip)) return false;
+        }
+        return true;
+    }
 
     private String extractContent(Document doc) {
         // Pick the candidate container with the most text — first-match can select an
@@ -206,13 +351,23 @@ public class WebScraperService {
         StringBuilder sb = new StringBuilder();
 
         Elements elements = target.select(
-                "h1, h2, h3, h4, h5, h6, p, li, td, th, " +
+                "h1, h2, h3, h4, h5, h6, p, li, table, " +
                 ".elementor-text-editor, .elementor-heading-title, " +
                 ".elementor-icon-list-text, .elementor-tab-title, " +
                 ".elementor-tab-content, blockquote, figcaption, " +
                 "address, .eael-tab-content");
 
         for (Element el : elements) {
+            // Avoid extracting cell contents separately if they are already inside a table
+            if (!el.tagName().equals("table") && el.parents().is("table")) {
+                continue;
+            }
+
+            if (el.tagName().equals("table")) {
+                sb.append(formatTableAsMarkdown(el));
+                continue;
+            }
+
             String text = el.ownText().trim();
             if (text.isEmpty()) {
                 text = el.text().trim();
@@ -226,6 +381,35 @@ public class WebScraperService {
                 sb.append(text).append("\n");
             }
         }
+        return sb.toString();
+    }
+
+    private String formatTableAsMarkdown(Element table) {
+        StringBuilder sb = new StringBuilder("\n\n");
+        Elements rows = table.select("tr");
+        if (rows.isEmpty()) return "";
+
+        for (int r = 0; r < rows.size(); r++) {
+            Element row = rows.get(r);
+            Elements cells = row.select("th, td");
+            if (cells.isEmpty()) continue;
+
+            sb.append("| ");
+            for (Element cell : cells) {
+                String txt = cell.text().trim().replace("|", "\\|").replaceAll("\\s+", " ");
+                sb.append(txt).append(" | ");
+            }
+            sb.append("\n");
+
+            if (r == 0) {
+                sb.append("| ");
+                for (int c = 0; c < cells.size(); c++) {
+                    sb.append("--- | ");
+                }
+                sb.append("\n");
+            }
+        }
+        sb.append("\n");
         return sb.toString();
     }
 
