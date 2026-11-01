@@ -1,0 +1,91 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ── Base resets ──────────────────────────────────────────────────────── */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #a8a6f5 transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: #a8a6f5;
+  border-radius: 3px;
+}
+
+html, body, #root {
+  height: 100%;
+}
+
+/* ── Markdown inside chat bubbles ─────────────────────────────────────── */
+.chat-markdown h1,
+.chat-markdown h2,
+.chat-markdown h3,
+.chat-markdown h4 {
+  @apply font-semibold mt-3 mb-1;
+}
+.chat-markdown h1 { @apply text-lg; }
+.chat-markdown h2 { @apply text-base; }
+.chat-markdown h3 { @apply text-sm uppercase tracking-wide text-wce-400; }
+
+.chat-markdown p {
+  @apply mb-2 leading-relaxed;
+}
+.chat-markdown ul,
+.chat-markdown ol {
+  @apply ml-5 mb-2 space-y-1;
+}
+.chat-markdown ul { @apply list-disc; }
+.chat-markdown ol { @apply list-decimal; }
+
+.chat-markdown a {
+  @apply text-wce-400 underline underline-offset-2 hover:text-wce-300 transition-colors;
+}
+.chat-markdown code {
+  @apply bg-wce-900/10 text-wce-600 text-xs px-1.5 py-0.5 rounded font-mono;
+}
+.chat-markdown pre {
+  @apply bg-wce-950 text-wce-100 p-3 rounded-lg text-xs overflow-x-auto mb-2;
+}
+.chat-markdown pre code {
+  @apply bg-transparent text-inherit p-0;
+}
+.chat-markdown blockquote {
+  @apply border-l-4 border-wce-300 pl-3 italic text-slate-500 mb-2;
+}
+.chat-markdown strong {
+  @apply font-semibold;
+}
+.chat-markdown table {
+  @apply w-full border-collapse mb-2 text-sm;
+}
+.chat-markdown th {
+  @apply bg-wce-50 text-wce-700 text-left px-3 py-1.5 border border-wce-100 font-semibold;
+}
+.chat-markdown td {
+  @apply px-3 py-1.5 border border-slate-200;
+}
+
+/* ── Typing indicator ─────────────────────────────────────────────────── */
+.typing-dot {
+  @apply w-2 h-2 rounded-full bg-wce-300;
+  animation: pulseDot 1.4s infinite ease-in-out both;
+}
+.typing-dot:nth-child(1) { animation-delay: -0.32s; }
+.typing-dot:nth-child(2) { animation-delay: -0.16s; }
+.typing-dot:nth-child(3) { animation-delay: 0s; }
+
+@keyframes pulseDot {
+  0%, 80%, 100% { transform: scale(0); opacity: 0.5; }
+  40% { transform: scale(1); opacity: 1; }
+}
+
+/* ── Glassmorphism helper ─────────────────────────────────────────────── */
+.glass {
+  @apply bg-white/70 backdrop-blur-xl border border-white/30;
+}

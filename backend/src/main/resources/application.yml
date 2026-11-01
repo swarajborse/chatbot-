@@ -1,0 +1,39 @@
+server:
+  port: 8080
+
+# ------------------------------------------------- Application settings
+app:
+  gemini:
+    api-key: ${GEMINI_API_KEY:}
+    model: ${GEMINI_MODEL:gemini-3.5-flash}
+    temperature: ${GEMINI_TEMPERATURE:0.3}
+    top-p: ${GEMINI_TOP_P:0.9}
+    max-output-tokens: ${GEMINI_MAX_OUTPUT_TOKENS:2048}
+
+  cors:
+    allowed-origins: ${CORS_ORIGINS:http://localhost:5173}
+
+  vector-store:
+    path: ${VECTOR_STORE_PATH:./data/embeddings.json}
+
+  rag:
+    max-results: ${RAG_MAX_RESULTS:10}
+    min-score: ${RAG_MIN_SCORE:0.3}
+
+  ingestion:
+    api-key: ${INGESTION_API_KEY:changeme}
+    chunk-size: ${CHUNK_SIZE:1500}
+    chunk-overlap: ${CHUNK_OVERLAP:200}
+
+  rate-limit:
+    max-requests: ${RATE_LIMIT_MAX_REQUESTS:15}
+    window-seconds: ${RATE_LIMIT_WINDOW_SECONDS:60}
+
+  feedback:
+    path: ${FEEDBACK_PATH:./data/feedback.jsonl}
+
+# ------------------------------------------------- Logging
+logging:
+  level:
+    com.wce.smartbot: INFO
+    dev.langchain4j: INFO
