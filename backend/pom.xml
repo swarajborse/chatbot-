@@ -71,6 +71,13 @@
             <version>1.18.1</version>
         </dependency>
 
+        <!-- ==================== PDF Extraction ==================== -->
+        <dependency>
+            <groupId>org.apache.pdfbox</groupId>
+            <artifactId>pdfbox</artifactId>
+            <version>3.0.3</version>
+        </dependency>
+
         <!-- ==================== Testing ==================== -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
