@@ -1,6 +1,6 @@
-# 🎓 WCE SmartBot
+# 🎓 SmartBot
 
-**AI-powered chatbot for Walchand College of Engineering, Sangli.**
+
 Built with **Spring Boot + LangChain4j** (backend) and **React + Vite + Tailwind CSS** (frontend).
 
 ---
