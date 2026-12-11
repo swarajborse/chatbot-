@@ -1,5 +1,6 @@
 package com.wce.smartbot.dto;
 
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 
@@ -10,9 +11,16 @@ public record ChatRequest(
         @Size(max = 1000, message = "Question must be under 1000 characters")
         String question,
 
-        /** Previous conversation turns for context (optional, max 10). */
-        List<ConversationTurn> history
+        /** Previous conversation turns for context (optional, max 20 items). */
+        @Size(max = 20, message = "Conversation history cannot exceed 20 turns")
+        List<@Valid ConversationTurn> history
 ) {
-    /** A single user ↔ assistant exchange. */
-    public record ConversationTurn(String role, String content) {}
+    /** A single user or assistant turn. */
+    public record ConversationTurn(
+            @Size(max = 20)
+            String role,
+
+            @Size(max = 4000)
+            String content
+    ) {}
 }

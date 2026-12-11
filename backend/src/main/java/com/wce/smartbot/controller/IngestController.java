@@ -2,7 +2,6 @@ package com.wce.smartbot.controller;
 
 import com.wce.smartbot.service.IngestionService;
 import com.wce.smartbot.service.IngestionService.IngestionResult;
-import com.wce.smartbot.service.WebScraperService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -10,6 +9,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -17,8 +19,10 @@ import java.util.Map;
  * Ingestion endpoints — all protected by the {@code X-Ingest-Key} header.
  *
  * <ul>
- *   <li>{@code POST /api/ingest} — ingest a fixed list of URLs (default 42 pages).</li>
- *   <li>{@code POST /api/ingest/crawl} — BFS-crawl from a seed URL then ingest.</li>
+ *   <li>{@code POST /api/ingest} — runs full website crawl-and-ingest by default (when {@code urls}
+ *       is omitted and {@code app.ingestion.default-crawl=true}), or ingests specific {@code urls}.</li>
+ *   <li>{@code POST /api/ingest/crawl} — explicitly crawls from a seed URL and ingests HTML + PDFs.</li>
+ *   <li>{@code GET /api/ingest/status} — reports whether ingestion is running and last run summary.</li>
  * </ul>
  */
 @RestController
@@ -28,39 +32,28 @@ public class IngestController {
     private static final Logger log = LoggerFactory.getLogger(IngestController.class);
 
     private final IngestionService ingestionService;
-    private final WebScraperService webScraperService;
 
     @Value("${app.ingestion.api-key:changeme}")
     private String ingestionApiKey;
 
-    @Value("${app.ingestion.crawl-max-pages:200}")
+    @Value("${app.ingestion.crawl-max-pages:500}")
     private int defaultMaxPages;
 
-    public IngestController(IngestionService ingestionService,
-                            WebScraperService webScraperService) {
-        this.ingestionService  = ingestionService;
-        this.webScraperService = webScraperService;
+    @Value("${app.ingestion.crawl-max-depth:5}")
+    private int defaultMaxDepth;
+
+    @Value("${app.ingestion.default-crawl:true}")
+    private boolean defaultCrawl;
+
+    public IngestController(IngestionService ingestionService) {
+        this.ingestionService = ingestionService;
     }
 
     /* ─── Request bodies ────────────────────────────────────────────────── */
 
-    /**
-     * @param urls        List of URLs to ingest; omit to use the default 42-page list.
-     * @param incremental When {@code true}, pages cached within the TTL window are
-     *                    served from disk — no network request is made for them.
-     *                    Changed pages are re-scraped and re-embedded automatically.
-     *                    Defaults to {@code false} (full re-scrape).
-     */
-    public record IngestRequest(List<String> urls, Boolean incremental) {}
+    public record IngestRequest(List<String> urls, Boolean incremental, Boolean crawl) {}
 
-    /**
-     * @param seed        Relative or absolute URL to start crawling from.
-     *                    Defaults to {@code "/"} when omitted.
-     * @param maxPages    Maximum number of pages to crawl.
-     *                    Server-side cap applied; defaults to {@code app.ingestion.crawl-max-pages}.
-     * @param incremental Same TTL-cache semantics as in {@link IngestRequest}.
-     */
-    public record CrawlRequest(String seed, Integer maxPages, Boolean incremental) {}
+    public record CrawlRequest(String seed, Integer maxPages, Integer maxDepth, Boolean incremental) {}
 
     /* ─── POST /api/ingest ──────────────────────────────────────────────── */
 
@@ -77,12 +70,18 @@ public class IngestController {
                     .body(Map.of("error", "Ingestion is already in progress"));
         }
 
-        log.info("Ingestion triggered via API");
+        List<String> urls = (request != null) ? request.urls() : null;
+        boolean incremental = request != null && Boolean.TRUE.equals(request.incremental());
+        boolean shouldCrawl = (urls == null || urls.isEmpty())
+                && (request != null && request.crawl() != null ? request.crawl() : defaultCrawl);
+
+        log.info("Ingestion triggered via API (crawl={}, incremental={}, explicitUrls={})",
+                shouldCrawl, incremental, urls != null ? urls.size() : 0);
 
         try {
-            List<String> urls = (request != null) ? request.urls() : null;
-            boolean incremental = request != null && Boolean.TRUE.equals(request.incremental());
-            IngestionResult result = ingestionService.ingest(urls, incremental);
+            IngestionResult result = shouldCrawl
+                    ? ingestionService.crawlAndIngest("/", defaultMaxPages, defaultMaxDepth, incremental)
+                    : ingestionService.ingest(urls, incremental);
             return ResponseEntity.ok(result);
         } catch (Exception e) {
             log.error("Ingestion failed", e);
@@ -93,15 +92,6 @@ public class IngestController {
 
     /* ─── POST /api/ingest/crawl ────────────────────────────────────────── */
 
-    /**
-     * BFS-crawls the WCE website starting from {@code seed} (default: {@code "/"}),
-     * then runs the full ingestion pipeline (HTML + PDFs) on all discovered URLs.
-     *
-     * <p>Example request body:
-     * <pre>{@code
-     * { "seed": "/", "maxPages": 150 }
-     * }</pre>
-     */
     @PostMapping("/ingest/crawl")
     public ResponseEntity<?> crawlAndIngest(
             @RequestHeader(value = "X-Ingest-Key", required = false) String apiKey,
@@ -115,21 +105,23 @@ public class IngestController {
                     .body(Map.of("error", "Ingestion is already in progress"));
         }
 
-        String seed     = (request != null && request.seed() != null) ? request.seed() : "/";
-        int    maxPages = (request != null && request.maxPages() != null)
+        String seed = (request != null && request.seed() != null && !request.seed().isBlank())
+                ? request.seed() : "/";
+        int maxPages = (request != null && request.maxPages() != null && request.maxPages() > 0)
                 ? Math.min(request.maxPages(), defaultMaxPages)
                 : defaultMaxPages;
+        int maxDepth = (request != null && request.maxDepth() != null && request.maxDepth() > 0)
+                ? Math.min(request.maxDepth(), defaultMaxDepth)
+                : defaultMaxDepth;
         boolean incremental = request != null && Boolean.TRUE.equals(request.incremental());
 
-        log.info("Crawl-and-ingest triggered via API: seed={}, maxPages={}, incremental={}",
-                seed, maxPages, incremental);
+        log.info("Crawl-and-ingest triggered via API: seed={}, maxPages={}, maxDepth={}, incremental={}",
+                seed, maxPages, maxDepth, incremental);
 
         try {
-            List<String> urls = webScraperService.crawlFromSeed(seed, maxPages);
-            log.info("Crawl discovered {} page(s); starting ingestion...", urls.size());
-            IngestionResult result = ingestionService.ingest(urls, incremental);
+            IngestionResult result = ingestionService.crawlAndIngest(seed, maxPages, maxDepth, incremental);
             return ResponseEntity.ok(Map.of(
-                    "crawledPages", urls.size(),
+                    "crawledPages", result.pagesScraped() + result.pagesCachedHit(),
                     "ingestionResult", result
             ));
         } catch (Exception e) {
@@ -139,13 +131,37 @@ public class IngestController {
         }
     }
 
+    /* ─── GET /api/ingest/status ────────────────────────────────────────── */
+
+    @GetMapping("/ingest/status")
+    public ResponseEntity<?> status(
+            @RequestHeader(value = "X-Ingest-Key", required = false) String apiKey) {
+        ResponseEntity<?> authError = checkAuth(apiKey);
+        if (authError != null) return authError;
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("inProgress", ingestionService.isIngestionInProgress());
+        body.put("lastResult", ingestionService.getLastResult().orElse(null));
+        return ResponseEntity.ok(body);
+    }
+
     /* ─── Helpers ───────────────────────────────────────────────────────── */
 
     private ResponseEntity<?> checkAuth(String apiKey) {
-        if (apiKey == null || !apiKey.equals(ingestionApiKey)) {
+        if (ingestionApiKey == null || ingestionApiKey.isBlank()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("error", "INGESTION_API_KEY is not configured on the server"));
+        }
+        if (apiKey == null || !constantTimeEquals(apiKey, ingestionApiKey)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("error", "Missing or invalid X-Ingest-Key header"));
         }
         return null;
+    }
+
+    private boolean constantTimeEquals(String a, String b) {
+        return MessageDigest.isEqual(
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8));
     }
 }

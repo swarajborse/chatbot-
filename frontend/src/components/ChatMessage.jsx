@@ -136,6 +136,11 @@ export default function ChatMessage({ message }) {
                                    group-hover:decoration-wce-400 transition-colors">
                     {src.title}
                   </span>
+                  {src.documentType === 'PDF' && (
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-wce-50 text-wce-600 font-medium flex-shrink-0">
+                      {src.pageNumber ? `PDF p.${src.pageNumber}` : 'PDF'}
+                    </span>
+                  )}
                   <span className="text-[9px] text-slate-300 ml-auto flex-shrink-0">
                     {Math.round(src.relevanceScore * 100)}%
                   </span>
