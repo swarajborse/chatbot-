@@ -1,67 +1,64 @@
 package com.wce.smartbot.service;
 
 import com.wce.smartbot.config.VectorStoreManager;
+import com.wce.smartbot.service.chunking.SmartDocumentSplitter;
+import com.wce.smartbot.service.metadata.MetadataEnricher;
+import com.wce.smartbot.service.versioning.DocumentVersionManager;
 import dev.langchain4j.data.document.Document;
 import dev.langchain4j.data.document.DocumentSplitter;
 import dev.langchain4j.data.document.Metadata;
-import dev.langchain4j.data.document.splitter.DocumentSplitters;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.model.embedding.EmbeddingModel;
+import dev.langchain4j.store.embedding.EmbeddingMatch;
 import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Optional;
-import java.util.Set;
+import java.time.Instant;
+import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Orchestrates the full ingestion pipeline:
- * scrape → clean → chunk → embed → store.
+ * Orchestrates the WCE website ingestion pipeline:
+ * crawl/scrape (HTML + PDFs) → deduplicate → enrich metadata →
+ * structure-aware chunking → embed (reusing unchanged vectors) → atomic store swap.
  *
- * <h3>Improvements in this version</h3>
- * <ul>
- *   <li><b>Richer metadata</b> — every chunk carries {@code category},
- *       {@code department}, {@code documentType}, {@code pageNumber},
- *       and {@code sourceFile} in addition to {@code url} and {@code title}.</li>
- *   <li><b>PDF ingestion</b> — after HTML pages are processed, PDFs discovered
- *       on those pages are downloaded, extracted page-by-page, chunked, and
- *       embedded.</li>
- *   <li><b>Incremental mode</b> — when {@code incremental=true} is passed, the
- *       pipeline first checks {@link ScrapedPageCache}. Pages that are still
- *       within the configured TTL are served from cache (no network round-trip).
- *       Stale pages are re-scraped; only pages whose content hash has changed are
- *       re-chunked and re-embedded, saving both time and API quota.</li>
- * </ul>
+ * <p>Uses ONLY official information crawled/scraped from {@code https://walchandsangli.ac.in/}.</p>
  */
 @Service
 public class IngestionService {
 
     private static final Logger log = LoggerFactory.getLogger(IngestionService.class);
+    private static final String CHUNK_SCHEMA_VERSION = "v3";
+    private static final int MIN_MEANINGFUL_CONTENT_CHARS = 60;
 
     private final WebScraperService scraperService;
     private final PdfScraperService pdfScraperService;
     private final ScrapedPageCache pageCache;
     private final EmbeddingModel embeddingModel;
     private final VectorStoreManager vectorStoreManager;
+    private final MetadataEnricher metadataEnricher;
+    private final DocumentVersionManager versionManager;
     private final AtomicBoolean ingestionInProgress = new AtomicBoolean(false);
+    private volatile IngestionResult lastResult;
 
-    @Value("${app.ingestion.chunk-size:1500}")
-    private int chunkSize;
+    @Value("${app.ingestion.chunk-size:800}")
+    private int chunkSize = 800;
 
-    @Value("${app.ingestion.chunk-overlap:200}")
-    private int chunkOverlap;
+    @Value("${app.ingestion.chunk-overlap:100}")
+    private int chunkOverlap = 100;
 
     @Value("${app.ingestion.pdf-enabled:true}")
-    private boolean pdfEnabled;
+    private boolean pdfEnabled = true;
+
+    @Value("${app.ingestion.crawl-max-pages:500}")
+    private int defaultMaxPages = 500;
+
+    @Value("${app.ingestion.crawl-max-depth:5}")
+    private int defaultMaxDepth = 5;
 
     /* ─── Result VO ────────────────────────────────────────────────────── */
 
@@ -70,10 +67,19 @@ public class IngestionService {
             int pagesCachedHit,
             int pdfsProcessed,
             int chunksCreated,
+            int chunksReused,
+            int duplicatesSkipped,
             int errors,
             List<String> errorDetails,
-            long durationMs
-    ) {}
+            long durationMs,
+            Instant completedAt
+    ) {
+        // Convenience 7-arg constructor preserving backwards compatibility in tests/callers
+        public IngestionResult(int pagesScraped, int pagesCachedHit, int pdfsProcessed,
+                               int chunksCreated, int errors, List<String> errorDetails, long durationMs) {
+            this(pagesScraped, pagesCachedHit, pdfsProcessed, chunksCreated, 0, 0, errors, errorDetails, durationMs, Instant.now());
+        }
+    }
 
     /* ─── Constructor ──────────────────────────────────────────────────── */
 
@@ -81,32 +87,27 @@ public class IngestionService {
                             PdfScraperService pdfScraperService,
                             ScrapedPageCache pageCache,
                             EmbeddingModel embeddingModel,
-                            VectorStoreManager vectorStoreManager) {
+                            VectorStoreManager vectorStoreManager,
+                            MetadataEnricher metadataEnricher,
+                            DocumentVersionManager versionManager) {
         this.scraperService     = scraperService;
         this.pdfScraperService  = pdfScraperService;
         this.pageCache          = pageCache;
         this.embeddingModel     = embeddingModel;
         this.vectorStoreManager = vectorStoreManager;
+        this.metadataEnricher   = metadataEnricher;
+        this.versionManager     = versionManager;
     }
 
     /* ─── Public API ───────────────────────────────────────────────────── */
 
-    /**
-     * Convenience overload — runs a full (non-incremental) ingest.
-     * Equivalent to {@code ingest(urls, false)}.
-     */
     public IngestionResult ingest(List<String> urls) {
         return ingest(urls, false);
     }
 
     /**
-     * Runs the full ingestion pipeline.
-     *
-     * @param urls        URLs to ingest; {@code null} or empty uses the default 42-page list.
-     * @param incremental When {@code true}, pages whose cache entry is still within the
-     *                    TTL are served from cache (no network). Pages with changed content
-     *                    are re-scraped and re-embedded; unchanged stale pages are
-     *                    re-embedded from cached text.
+     * Ingests a specific list of WCE URLs (or {@link WebScraperService#getDefaultUrls()}
+     * when {@code urls} is null/empty) along with PDFs discovered on those pages.
      */
     public IngestionResult ingest(List<String> urls, boolean incremental) {
         if (!ingestionInProgress.compareAndSet(false, true)) {
@@ -114,116 +115,99 @@ public class IngestionService {
         }
 
         long start = System.currentTimeMillis();
-
         try {
-            if (urls == null || urls.isEmpty()) {
-                urls = scraperService.getDefaultUrls();
-            }
+            List<String> targetUrls = (urls == null || urls.isEmpty())
+                    ? scraperService.getDefaultUrls()
+                    : urls;
 
-            DocumentSplitter splitter = DocumentSplitters.recursive(chunkSize, chunkOverlap);
-            InMemoryEmbeddingStore<TextSegment> newStore = new InMemoryEmbeddingStore<>();
+            List<WebScraperService.DetailedScrapedPage> pages = new ArrayList<>();
+            Map<String, WebScraperService.DiscoveredPdf> discoveredPdfs = new LinkedHashMap<>();
+            List<String> errorDetails = new ArrayList<>();
+            int pagesScraped = 0;
+            int cacheHits = 0;
+            int errors = 0;
 
-            int pagesScraped   = 0;
-            int cacheHits      = 0;
-            int pdfsProcessed  = 0;
-            int totalChunks    = 0;
-            int errors         = 0;
-            List<String> errorDetails        = new ArrayList<>();
-            List<String> scrapedAbsoluteUrls = new ArrayList<>();
-
-            // ── Phase 0: Curated Knowledge Base (wce-faqs.md) ────────────
-            totalChunks += ingestStaticFaqs(splitter, newStore);
-
-            // ── Phase 1: HTML pages ──────────────────────────────────────
-            for (String url : urls) {
+            for (String rawUrl : targetUrls) {
+                String normalized = scraperService.normalizeUrl(rawUrl);
+                if (normalized == null) {
+                    errors++;
+                    errorDetails.add(rawUrl + " — Invalid or outside official WCE domain");
+                    continue;
+                }
                 try {
-                    WebScraperService.ScrapedPage page = resolvePage(url, incremental);
-
-                    if (page == null || page.content().length() < 50) {
-                        log.warn("Skipping {} — too little content", url);
-                        continue;
+                    ResolvedPageOutcome outcome = resolveHtmlPage(normalized, incremental);
+                    if (outcome.fromCache()) cacheHits++; else pagesScraped++;
+                    if (outcome.page() != null) {
+                        pages.add(outcome.page());
+                        for (WebScraperService.DiscoveredPdf pdf : outcome.page().pdfLinks()) {
+                            discoveredPdfs.putIfAbsent(pdf.pdfUrl(), pdf);
+                        }
                     }
-
-                    boolean fromCache = incremental && isFreshInCache(url);
-                    if (fromCache) {
-                        cacheHits++;
-                        log.info("↩ [CACHE ] {}", page.title());
-                    } else {
-                        pagesScraped++;
-                        log.info("✓ [SCRAPE] {}", page.title());
+                    if (!outcome.fromCache()) {
+                        Thread.sleep(250);
                     }
-
-                    Metadata metadata = buildHtmlMetadata(page);
-                    Document document = Document.from(page.content(), metadata);
-
-                    List<TextSegment> segments = splitter.split(document);
-                    for (TextSegment segment : segments) {
-                        Embedding embedding = embeddingModel.embed(segment).content();
-                        newStore.add(embedding, segment);
-                        totalChunks++;
-                    }
-
-                    scrapedAbsoluteUrls.add(page.url());
-
-                    if (!fromCache) {
-                        Thread.sleep(500); // polite delay only for live requests
-                    }
-
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     throw new RuntimeException("Ingestion interrupted", ie);
                 } catch (Exception e) {
                     errors++;
-                    String msg = url + " — " + e.getMessage();
-                    errorDetails.add(msg);
-                    log.error("✗ Failed to ingest {}: {}", url, e.getMessage());
+                    errorDetails.add(normalized + " — " + e.getMessage());
+                    log.error("✗ Failed to scrape {}: {}", normalized, e.getMessage());
                 }
             }
 
-            // ── Phase 2: PDFs discovered on the scraped HTML pages ───────
-            if (pdfEnabled) {
-                try {
-                    List<PdfScraperService.PdfPage> pdfPages =
-                            pdfScraperService.discoverAndExtract(scrapedAbsoluteUrls);
-
-                    Set<String> seenPdfs = new LinkedHashSet<>();
-                    for (PdfScraperService.PdfPage pdfPage : pdfPages) {
-                        if (pdfPage.content().length() < 50) continue;
-
-                        Metadata metadata = buildPdfMetadata(pdfPage);
-                        Document document = Document.from(pdfPage.content(), metadata);
-
-                        List<TextSegment> segments = splitter.split(document);
-                        for (TextSegment segment : segments) {
-                            Embedding embedding = embeddingModel.embed(segment).content();
-                            newStore.add(embedding, segment);
-                            totalChunks++;
-                        }
-
-                        seenPdfs.add(pdfPage.pdfUrl());
-                        log.info("✓ [PDF   ] {} p.{} → {} chunks",
-                                pdfPage.sourceFile(), pdfPage.pageNumber(), segments.size());
-                    }
-                    pdfsProcessed = seenPdfs.size();
-
-                } catch (Exception e) {
-                    errors++;
-                    errorDetails.add("PDF phase — " + e.getMessage());
-                    log.error("✗ PDF ingestion phase failed: {}", e.getMessage());
-                }
-            }
-
-            // ── Atomically swap the store ────────────────────────────────
-            vectorStoreManager.replaceStore(newStore);
-            long duration = System.currentTimeMillis() - start;
-
-            log.info("Ingestion complete: {} scraped, {} cache hits, {} PDFs, {} chunks, {} errors in {}ms",
-                    pagesScraped, cacheHits, pdfsProcessed, totalChunks, errors, duration);
-
-            return new IngestionResult(pagesScraped, cacheHits, pdfsProcessed,
-                    totalChunks, errors, errorDetails, duration);
-
+            IngestionResult result = processScrapedCorpus(
+                    pages,
+                    new ArrayList<>(discoveredPdfs.values()),
+                    pagesScraped,
+                    cacheHits,
+                    errors,
+                    errorDetails,
+                    incremental,
+                    start
+            );
+            this.lastResult = result;
+            return result;
         } finally {
+            pageCache.flush();
+            versionManager.flush();
+            ingestionInProgress.set(false);
+        }
+    }
+
+    /**
+     * Performs complete discovery (robots + XML sitemaps + seed BFS) and ingests all
+     * discovered WCE HTML pages and PDF documents in a single pass.
+     */
+    public IngestionResult crawlAndIngest(String seed, Integer maxPages, Integer maxDepth, boolean incremental) {
+        if (!ingestionInProgress.compareAndSet(false, true)) {
+            throw new IllegalStateException("Ingestion is already in progress. Please wait.");
+        }
+
+        long start = System.currentTimeMillis();
+        try {
+            int capPages = maxPages != null ? Math.max(1, maxPages) : defaultMaxPages;
+            int capDepth = maxDepth != null ? Math.max(1, maxDepth) : defaultMaxDepth;
+
+            WebScraperService.CrawlOutcome crawl = scraperService.crawlAndScrape(
+                    seed != null ? seed : "/", capPages, capDepth, pageCache, incremental);
+
+            List<String> errorDetails = new ArrayList<>(crawl.errorDetails());
+            IngestionResult result = processScrapedCorpus(
+                    crawl.pages(),
+                    crawl.discoveredPdfs(),
+                    crawl.networkScrapes(),
+                    crawl.cacheHits(),
+                    crawl.errors(),
+                    errorDetails,
+                    incremental,
+                    start
+            );
+            this.lastResult = result;
+            return result;
+        } finally {
+            pageCache.flush();
+            versionManager.flush();
             ingestionInProgress.set(false);
         }
     }
@@ -232,93 +216,259 @@ public class IngestionService {
         return ingestionInProgress.get();
     }
 
-    /* ─── Helpers ───────────────────────────────────────────────────────── */
+    public Optional<IngestionResult> getLastResult() {
+        return Optional.ofNullable(lastResult);
+    }
 
-    /**
-     * Returns the page for {@code url}, using the cache when incremental mode
-     * is active and the entry is still fresh.
-     *
-     * <ul>
-     *   <li>Fresh cache hit → return cached page immediately.</li>
-     *   <li>Stale or missing → scrape live, store in cache, return scraped page.</li>
-     * </ul>
-     */
-    private WebScraperService.ScrapedPage resolvePage(String url, boolean incremental)
-            throws Exception {
-        if (incremental) {
-            Optional<WebScraperService.ScrapedPage> cached = pageCache.getFresh(url);
-            if (cached.isPresent()) {
-                return cached.get();
+    /* ─── Core Corpus Indexing Pipeline ────────────────────────────────── */
+
+    private IngestionResult processScrapedCorpus(
+            List<WebScraperService.DetailedScrapedPage> pages,
+            List<WebScraperService.DiscoveredPdf> discoveredPdfs,
+            int pagesScraped,
+            int cacheHits,
+            int initialErrors,
+            List<String> errorDetails,
+            boolean incremental,
+            long startMs) {
+
+        DocumentSplitter splitter = new SmartDocumentSplitter(chunkSize, chunkSize + 200, chunkOverlap);
+        InMemoryEmbeddingStore<TextSegment> newStore = new InMemoryEmbeddingStore<>();
+        String chunkConfigTag = CHUNK_SCHEMA_VERSION + ":" + chunkSize + ":" + chunkOverlap;
+
+        Set<String> seenContentHashes = new HashSet<>();
+        int totalChunks = 0;
+        int chunksReused = 0;
+        int duplicatesSkipped = 0;
+        int pdfsProcessed = 0;
+        int errors = initialErrors;
+
+        // ── Phase 1: HTML pages ─────────────────────────────────────────
+        for (WebScraperService.DetailedScrapedPage page : pages) {
+            if (!hasMeaningfulContent(page.content())) {
+                log.debug("Skipping low-content/stub page {} ({} chars)", page.url(),
+                        page.content() != null ? page.content().length() : 0);
+                continue;
+            }
+
+            String contentHash = metadataEnricher.computeContentHash(page.content());
+            if (!seenContentHashes.add(contentHash)) {
+                duplicatesSkipped++;
+                log.debug("Skipping duplicate HTML content at {}", page.url());
+                continue;
+            }
+
+            String academicYear = metadataEnricher.inferAcademicYear(page.title(), page.content(), page.url());
+            String sourceDate = metadataEnricher.inferPublicationDate(
+                    page.title(), page.content(), page.url(), page.sourceDate());
+
+            DocumentVersionManager.IngestCheckResult check =
+                    versionManager.processDocument(page.url(), page.title(), page.content(), academicYear, false);
+
+            if (tryReuseEmbeddings(newStore, page.url(), check, chunkConfigTag, sourceDate)) {
+                int reused = vectorStoreManager.getExistingMatchesForUrl(page.url()).size();
+                chunksReused += reused;
+                totalChunks += reused;
+                continue;
+            }
+
+            Metadata metadata = buildHtmlMetadata(page, check.record(), sourceDate, chunkConfigTag);
+            Document document = Document.from(page.content(), metadata);
+            List<TextSegment> segments = splitter.split(document);
+            for (TextSegment segment : segments) {
+                Embedding embedding = embeddingModel.embed(segment).content();
+                newStore.add(embedding, segment);
+                totalChunks++;
             }
         }
 
-        // Live scrape — always update cache so next incremental run benefits
-        WebScraperService.ScrapedPage page = scraperService.scrapePage(url);
-        pageCache.put(page.url(), page); // use absolute URL as key
-        return page;
+        // ── Phase 2: Discovered PDFs ────────────────────────────────────
+        if (pdfEnabled && discoveredPdfs != null && !discoveredPdfs.isEmpty()) {
+            try {
+                List<String> pdfErrors = new ArrayList<>();
+                List<PdfScraperService.PdfDocumentResult> pdfDocs = pdfScraperService.extractDiscoveredPdfs(
+                        discoveredPdfs, pageCache, incremental, pdfErrors);
+                errors += pdfErrors.size();
+                errorDetails.addAll(pdfErrors);
+
+                for (PdfScraperService.PdfDocumentResult pdfDoc : pdfDocs) {
+                    String combined = pdfDoc.combinedContent();
+                    if (combined.length() < MIN_MEANINGFUL_CONTENT_CHARS) continue;
+
+                    String pdfHash = metadataEnricher.computeContentHash(combined);
+                    if (!seenContentHashes.add(pdfHash)) {
+                        duplicatesSkipped++;
+                        log.debug("Skipping duplicate PDF content at {}", pdfDoc.pdfUrl());
+                        continue;
+                    }
+
+                    String academicYear = metadataEnricher.inferAcademicYear(pdfDoc.title(), combined, pdfDoc.pdfUrl());
+                    String sourceDate = metadataEnricher.inferPublicationDate(
+                            pdfDoc.title(), combined, pdfDoc.pdfUrl(), pdfDoc.sourceDate());
+
+                    DocumentVersionManager.IngestCheckResult check =
+                            versionManager.processDocument(pdfDoc.pdfUrl(), pdfDoc.title(), combined, academicYear, false);
+
+                    if (tryReuseEmbeddings(newStore, pdfDoc.pdfUrl(), check, chunkConfigTag, sourceDate)) {
+                        int reused = vectorStoreManager.getExistingMatchesForUrl(pdfDoc.pdfUrl()).size();
+                        chunksReused += reused;
+                        totalChunks += reused;
+                        pdfsProcessed++;
+                        continue;
+                    }
+
+                    for (PdfScraperService.PdfPage pdfPage : pdfDoc.pages()) {
+                        if (pdfPage.content().length() < 30) continue;
+                        Metadata metadata = buildPdfMetadata(pdfDoc, pdfPage, check.record(), sourceDate, chunkConfigTag);
+                        Document document = Document.from(pdfPage.content(), metadata);
+                        List<TextSegment> segments = splitter.split(document);
+                        for (TextSegment segment : segments) {
+                            Embedding embedding = embeddingModel.embed(segment).content();
+                            newStore.add(embedding, segment);
+                            totalChunks++;
+                        }
+                    }
+                    pdfsProcessed++;
+                }
+            } catch (Exception e) {
+                errors++;
+                errorDetails.add("PDF phase — " + e.getMessage());
+                log.error("✗ PDF ingestion phase failed: {}", e.getMessage());
+            }
+        }
+
+        // ── Atomic swap ─────────────────────────────────────────────────
+        vectorStoreManager.replaceStore(newStore);
+        long duration = System.currentTimeMillis() - startMs;
+
+        log.info("Ingestion complete: {} scraped, {} cache hits, {} PDFs, {} total chunks ({} reused), {} dupes skipped, {} errors in {}ms",
+                pagesScraped, cacheHits, pdfsProcessed, totalChunks, chunksReused, duplicatesSkipped, errors, duration);
+
+        return new IngestionResult(pagesScraped, cacheHits, pdfsProcessed, totalChunks,
+                chunksReused, duplicatesSkipped, errors, errorDetails, duration, Instant.now());
     }
 
-    /**
-     * Returns {@code true} when the URL currently has a fresh entry in the cache.
-     * Used only for logging ("CACHE" vs "SCRAPE" label).
-     */
-    private boolean isFreshInCache(String url) {
-        // A fresh hit means getFresh returned a value — but we've already called that.
-        // Check the simplified version: does the cache have this key with a recent timestamp?
-        return pageCache.getFresh(url).isPresent();
+    private boolean tryReuseEmbeddings(
+            InMemoryEmbeddingStore<TextSegment> targetStore,
+            String url,
+            DocumentVersionManager.IngestCheckResult check,
+            String chunkConfigTag,
+            String sourceDate) {
+
+        if (check.action() != DocumentVersionManager.IngestAction.DUPLICATE_UNCHANGED) {
+            return false;
+        }
+        List<EmbeddingMatch<TextSegment>> existing = vectorStoreManager.getExistingMatchesForUrl(url);
+        if (existing.isEmpty()) {
+            return false;
+        }
+        Metadata firstMeta = existing.get(0).embedded().metadata();
+        if (!Objects.equals(chunkConfigTag, firstMeta.getString("chunkVersion"))) {
+            return false;
+        }
+        if (!Objects.equals(sourceDate, firstMeta.getString("publicationDate"))) {
+            return false;
+        }
+        for (EmbeddingMatch<TextSegment> match : existing) {
+            targetStore.add(match.embedding(), match.embedded());
+        }
+        return true;
+    }
+
+    private record ResolvedPageOutcome(WebScraperService.DetailedScrapedPage page, boolean fromCache) {}
+
+    private ResolvedPageOutcome resolveHtmlPage(String normalizedUrl, boolean incremental) throws Exception {
+        if (incremental) {
+            Optional<ScrapedPageCache.CacheEntry> fresh = pageCache.getFreshEntry(normalizedUrl);
+            if (fresh.isPresent()) {
+                ScrapedPageCache.CacheEntry ce = fresh.get();
+                WebScraperService.DetailedScrapedPage cached = new WebScraperService.DetailedScrapedPage(
+                        normalizedUrl,
+                        ce.title(),
+                        ce.content(),
+                        ce.lastModified(),
+                        ce.etag(),
+                        ce.sourceDate(),
+                        ce.internalLinks() != null ? ce.internalLinks() : List.of(),
+                        ce.pdfLinks() != null ? ce.pdfLinks() : List.of()
+                );
+                log.info("↩ [CACHE ] {}", cached.title());
+                return new ResolvedPageOutcome(cached, true);
+            }
+        }
+
+        Optional<ScrapedPageCache.CacheEntry> stale = incremental ? pageCache.getEntry(normalizedUrl) : Optional.empty();
+        String prevEtag = stale.map(ScrapedPageCache.CacheEntry::etag).orElse(null);
+        String prevLastMod = stale.map(ScrapedPageCache.CacheEntry::lastModified).orElse(null);
+
+        WebScraperService.DetailedScrapedPage scraped = scraperService.scrapePageDetailed(normalizedUrl, prevEtag, prevLastMod);
+        if (scraped == null && stale.isPresent()) {
+            ScrapedPageCache.CacheEntry ce = stale.get();
+            pageCache.touch(normalizedUrl);
+            WebScraperService.DetailedScrapedPage reused = new WebScraperService.DetailedScrapedPage(
+                    normalizedUrl, ce.title(), ce.content(), ce.lastModified(), ce.etag(), ce.sourceDate(),
+                    ce.internalLinks() != null ? ce.internalLinks() : List.of(),
+                    ce.pdfLinks() != null ? ce.pdfLinks() : List.of()
+            );
+            log.info("↩ [304   ] {}", reused.title());
+            return new ResolvedPageOutcome(reused, true);
+        }
+
+        if (scraped != null) {
+            pageCache.putDetailed(scraped, false);
+            log.info("✓ [SCRAPE] {}", scraped.title());
+        }
+        return new ResolvedPageOutcome(scraped, false);
+    }
+
+    private boolean hasMeaningfulContent(String content) {
+        if (content == null || content.isBlank()) return false;
+        String withoutHeadingMarks = content.replaceAll("(?m)^#{1,6}\\s+.*$", "").trim();
+        return withoutHeadingMarks.length() >= MIN_MEANINGFUL_CONTENT_CHARS || content.length() >= 100;
     }
 
     /* ─── Metadata builders ─────────────────────────────────────────────── */
 
-    private Metadata buildHtmlMetadata(WebScraperService.ScrapedPage page) {
+    private Metadata buildHtmlMetadata(
+            WebScraperService.DetailedScrapedPage page,
+            DocumentVersionManager.DocumentRecord record,
+            String sourceDate,
+            String chunkConfigTag) {
         Metadata m = new Metadata();
-        m.put("url",          page.url());
-        m.put("title",        page.title());
-        m.put("documentType", "HTML");
-        m.put("category",     scraperService.inferCategory(page.url()));
-        m.put("department",   scraperService.inferDepartment(page.url()));
+        m.put("url",             page.url());
+        m.put("title",           page.title());
+        m.put("documentType",    "HTML");
+        m.put("category",        metadataEnricher.inferCategory(page.url(), page.title()));
+        m.put("department",      metadataEnricher.inferDepartment(page.url(), page.title()));
+        m.put("academicYear",    record != null ? record.academicYear() : "General");
+        m.put("publicationDate", sourceDate);
+        m.put("crawledAt",       Instant.now().toString().substring(0, 10));
+        m.put("version",         record != null ? String.valueOf(record.version()) : "1");
+        m.put("status",          record != null ? record.status().name() : "ACTIVE");
+        m.put("chunkVersion",    chunkConfigTag);
         return m;
     }
 
-    private Metadata buildPdfMetadata(PdfScraperService.PdfPage page) {
+    private Metadata buildPdfMetadata(
+            PdfScraperService.PdfDocumentResult pdfDoc,
+            PdfScraperService.PdfPage page,
+            DocumentVersionManager.DocumentRecord record,
+            String sourceDate,
+            String chunkConfigTag) {
         Metadata m = new Metadata();
-        m.put("url",          page.pdfUrl());
-        m.put("title",        page.title());
-        m.put("documentType", "PDF");
-        m.put("sourceFile",   page.sourceFile());
-        m.put("pageNumber",   String.valueOf(page.pageNumber()));
-        m.put("category",     scraperService.inferCategory(page.pdfUrl()));
-        m.put("department",   scraperService.inferDepartment(page.pdfUrl()));
+        m.put("url",             page.pdfUrl());
+        m.put("title",           pdfDoc.title());
+        m.put("documentType",    "PDF");
+        m.put("sourceFile",      page.sourceFile());
+        m.put("pageNumber",      String.valueOf(page.pageNumber()));
+        m.put("category",        metadataEnricher.inferCategory(page.pdfUrl(), pdfDoc.title()));
+        m.put("department",      metadataEnricher.inferDepartment(page.pdfUrl(), pdfDoc.title()));
+        m.put("academicYear",    record != null ? record.academicYear() : "General");
+        m.put("publicationDate", sourceDate);
+        m.put("crawledAt",       Instant.now().toString().substring(0, 10));
+        m.put("version",         record != null ? String.valueOf(record.version()) : "1");
+        m.put("status",          record != null ? record.status().name() : "ACTIVE");
+        m.put("chunkVersion",    chunkConfigTag);
         return m;
-    }
-
-    private int ingestStaticFaqs(DocumentSplitter splitter, InMemoryEmbeddingStore<TextSegment> store) {
-        try (InputStream in = getClass().getClassLoader().getResourceAsStream("data/wce-faqs.md")) {
-            if (in == null) {
-                log.warn("data/wce-faqs.md not found on classpath");
-                return 0;
-            }
-            String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            if (text.isBlank()) return 0;
-
-            Metadata metadata = new Metadata();
-            metadata.put("url", "https://walchandsangli.ac.in/faq");
-            metadata.put("title", "WCE Official FAQs and General Knowledge");
-            metadata.put("category", "General");
-            metadata.put("department", "General");
-            metadata.put("documentType", "FAQ");
-
-            Document doc = Document.from(text, metadata);
-            List<TextSegment> segments = splitter.split(doc);
-            for (TextSegment seg : segments) {
-                Embedding embedding = embeddingModel.embed(seg).content();
-                store.add(embedding, seg);
-            }
-            log.info("✓ [STATIC] Ingested {} curated FAQ chunks", segments.size());
-            return segments.size();
-        } catch (Exception e) {
-            log.warn("Could not ingest static FAQs: {}", e.getMessage());
-            return 0;
-        }
     }
 }
