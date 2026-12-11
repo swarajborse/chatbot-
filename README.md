@@ -1,80 +1,166 @@
-# 🎓 SmartBot
+# 🎓 WCE SmartBot
 
-
-Built with **Spring Boot + LangChain4j** (backend) and **React + Vite + Tailwind CSS** (frontend).
+Official-website-grounded AI chatbot for **Walchand College of Engineering (WCE), Sangli** (`https://walchandsangli.ac.in/`).
+Built with **Spring Boot 3 + LangChain4j** (backend) and **React + Vite + Tailwind CSS** (frontend).
 
 ---
 
-## Architecture
+## Architecture & RAG Data Flow
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                        React + Vite + Tailwind                      │
-│                       (Chat UI — port 5173)                         │
-└───────────────────────────┬─────────────────────────────────────────┘
-                            │  POST /api/chat
-                            ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                    Spring Boot + LangChain4j                        │
-│                       (API — port 8080)                             │
-│                                                                     │
-│  ┌──────────┐   ┌───────────────┐   ┌──────────────────────────┐   │
-│  │ Jsoup    │──▶│ Chunker +     │──▶│ InMemoryEmbeddingStore   │   │
-│  │ Scraper  │   │ AllMiniLm-L6  │   │  (persisted to JSON)     │   │
-│  └──────────┘   └───────────────┘   └────────────┬─────────────┘   │
-│                                                   │ search          │
-│  User question ──▶ embed ──▶ retrieve ──▶ prompt ──▶ Gemini ──▶ answer │
-└─────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│                       React + Vite + Tailwind                           │
+│                      (Chat UI — port 5173)                              │
+└──────────────────────────────┬──────────────────────────────────────────┘
+                               │  POST /api/chat
+                               ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    Spring Boot + LangChain4j                            │
+│                       (API — port 8080)                                 │
+│                                                                         │
+│  1. Ambiguity Check ──▶ Ask clarification when standalone query lacks   │
+│                         essential branch / year / category details      │
+│  2. QueryRewriter   ──▶ Follow-up resolution, typo normalization,       │
+│                         Marathi terms & safe WCE acronym expansion      │
+│  3. MetadataFilter  ──▶ Academic year & department signal extraction    │
+│  4. Hybrid Search   ──▶ Dense cosine (AllMiniLmL6V2) + field-weighted   │
+│                         Okapi BM25 merged via Reciprocal Rank Fusion    │
+│  5. ResultReranker  ──▶ Multi-signal scoring, per-URL diversity cap,    │
+│                         recency tie-breaker & low-relevance pruning     │
+│  6. AbstentionEngine──▶ Evidence sufficiency, future-year & injection   │
+│                         guards (refuses when not on official WCE site)  │
+│  7. ChatMessage LLM ──▶ SystemMessage + bounded conversation memory +   │
+│                         context with source dates -> Google Gemini      │
+│  8. CitationValidator─▶ Verifies [Source N] / [Source N, Page P] tags   │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
+
+### Website Data Collection & Ingestion Pipeline
+
+All chatbot knowledge is sourced **strictly** from `https://walchandsangli.ac.in/` (no manually written knowledge bases or external datasets):
+
+1. **Discovery (`WebScraperService`)**:
+   - Reads `robots.txt` (`Disallow:` rules and `Sitemap:` directives) and probes WordPress XML sitemaps (`/sitemap_index.xml`, `/wp-sitemap.xml`, `/sitemap.xml`).
+   - Seeds a canonicalized BFS crawl from `/` + XML sitemaps + baseline WCE hub/department/admission paths (`maxPages=500`, `maxDepth=5` by default).
+   - Normalizes `http`/`www` URLs, strips fragments and tracking parameters, deduplicates frontier items, and skips media/admin paths cleanly.
+2. **HTML Extraction (`WebScraperService`)**:
+   - Strips menus, headers, footers, share/social/search widgets, and Elementor boilerplate placeholders.
+   - Walks the DOM recursively in a single pass to prevent duplicate nested Elementor text while preserving Markdown headings, bullet lists, Markdown tables, external WCE links, and `<meta>` source dates.
+   - Collects both internal HTML links and `.pdf` links (alongside referring anchor text) in the same pass.
+3. **PDF Extraction (`PdfScraperService`)**:
+   - Downloads permitted WCE PDFs via `java.net.http.HttpClient` with User-Agent, redirects, timeouts, conditional `ETag`/`Last-Modified` headers, bounded size checks (`PDF_MAX_SIZE_MB`, default `25 MB`), and `%PDF-` signature validation.
+   - Extracts text page-by-page using Apache PDFBox while preserving page numbers and source dates.
+4. **Incremental Caching, Versioning & Chunking**:
+   - `ScrapedPageCache` persists HTML & PDF cache entries (`page-cache.json`) with TTL (`PAGE_CACHE_TTL_HOURS=24`), SHA-256 content hashes, and HTTP `ETag`/`Last-Modified`.
+   - `DocumentVersionManager` tracks document versions and content hashes (`document-versions.json`).
+   - `IngestionService` deduplicates identical content hashes across alias URLs, splits documents via `SmartDocumentSplitter` (strictly capped `<= chunkSize + 200` chars including breadcrumbs, with sentence-boundary splitting, overlap, and table-header replication), reuses existing embeddings for unchanged documents during incremental runs, and atomically swaps `VectorStoreManager` (`embeddings.json`) + `BM25Index`.
+
+---
 
 ## Prerequisites
 
-| Tool       | Version |
-|------------|---------|
-| Java       | 17+     |
-| Maven      | 3.9+    |
-| Node.js    | 18+     |
-| npm        | 9+      |
+| Tool    | Version |
+|---------|---------|
+| Java    | 17+     |
+| Maven   | 3.9+ (or included `backend/mvnw.cmd`) |
+| Node.js | 18+     |
+| npm     | 9+      |
+
+---
 
 ## Quick Start
 
-### 1. Clone & configure
+### 1. Configure Environment Variables
+
+Copy `.env.example` to `.env` in the repository root and set your keys:
 
 ```bash
-git clone <repo-url> && cd WCE_chatbot
 cp .env.example .env
-# Edit .env and set GEMINI_API_KEY (free at https://aistudio.google.com/apikey)
-# .env is a reference — Spring Boot reads environment variables, so export
-# the values you change in your shell before starting the backend.
 ```
 
-### 2. Start the backend
+`WceSmartBotApplication` automatically loads `.env` from the repository root (or `backend/.env`) on startup if environment variables are not already exported in your shell.
+
+Required / key environment variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GEMINI_API_KEY` | *(required for chat)* | Google Gemini API key from Google AI Studio |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model name |
+| `GEMINI_TEMPERATURE` | `0.0` | Sampling temperature |
+| `GEMINI_TIMEOUT_SECONDS` | `45` | LLM request timeout |
+| `INGESTION_API_KEY` | `changeme` | Secret header `X-Ingest-Key` for `/api/ingest*` |
+| `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowed frontend origins |
+| `VECTOR_STORE_PATH` | `./data/embeddings.json` | Persisted vector store file |
+| `CHUNK_SIZE` | `800` | Target chunk size (kept <= 1000 chars for `AllMiniLmL6V2` 256-token window) |
+| `CHUNK_OVERLAP` | `100` | Prose overlap characters across splits |
+| `RAG_MAX_RESULTS` | `8` | Max reranked chunks passed to Gemini |
+| `RAG_MIN_SCORE` | `0.22` | Dense retrieval score floor |
+| `RAG_MAX_CHUNKS_PER_SOURCE` | `3` | Max chunks kept per single URL during reranking |
+| `INGEST_DEFAULT_CRAWL` | `true` | When `true`, `POST /api/ingest` with `{}` crawls the full site |
+| `CRAWL_MAX_PAGES` | `500` | Max HTML pages visited per crawl |
+| `CRAWL_MAX_DEPTH` | `5` | Max BFS crawl depth |
+| `CRAWL_DELAY_MS` | `250` | Polite delay between HTTP requests |
+| `CRAWL_ALLOWED_HOSTS` | `walchandsangli.ac.in,www.walchandsangli.ac.in` | Allowed crawl hostnames |
+| `PAGE_CACHE_TTL_HOURS` | `24` | Cache freshness TTL for incremental crawls |
+| `PDF_ENABLED` | `true` | Enable PDF discovery and extraction |
+| `PDF_MAX_SIZE_MB` | `25` | Max single PDF download size |
+
+### 2. Start the Backend
+
+On Windows PowerShell:
+
+```powershell
+cd backend
+.\mvnw.cmd spring-boot:run
+```
+
+On Linux/macOS:
 
 ```bash
 cd backend
-
-# On Windows — set env vars then run:
-set GEMINI_API_KEY=your-key-here
-mvn spring-boot:run
-
-# Or on Linux/macOS:
-GEMINI_API_KEY=your-key-here mvn spring-boot:run
+./mvnw spring-boot:run
 ```
 
-The API starts on **http://localhost:8080**.
+Backend API starts on **http://localhost:8080**.
 
-### 3. Ingest the WCE knowledge base
+### 3. Crawl & Ingest the Complete WCE Website
+
+Full website crawl + HTML & PDF ingestion (first time / full refresh):
+
+```bash
+curl -X POST http://localhost:8080/api/ingest/crawl \
+  -H "X-Ingest-Key: changeme" \
+  -H "Content-Type: application/json" \
+  -d "{\"seed\": \"/\", \"maxPages\": 500, \"maxDepth\": 5, \"incremental\": false}"
+```
+
+*(Because `INGEST_DEFAULT_CRAWL=true` by default, calling `POST /api/ingest` with `{}` also runs the full site crawl.)*
+
+Incremental refresh (reuses fresh cached HTML/PDFs, sends `ETag`/`Last-Modified` conditional requests for expired entries, and reuses existing vector embeddings for unchanged documents):
+
+```bash
+curl -X POST http://localhost:8080/api/ingest/crawl \
+  -H "X-Ingest-Key: changeme" \
+  -H "Content-Type: application/json" \
+  -d "{\"incremental\": true}"
+```
+
+Ingest specific WCE URLs only:
 
 ```bash
 curl -X POST http://localhost:8080/api/ingest \
   -H "X-Ingest-Key: changeme" \
   -H "Content-Type: application/json" \
-  -d "{}"
+  -d "{\"urls\": [\"/admissions/fees-as-per-authorities-dte-fra/\", \"/student-careers/career-development-cell/placement-in-wce/\"], \"incremental\": false}"
 ```
 
-This scrapes ~42 official WCE pages, chunks the text, generates embeddings locally, and saves the vector store to `backend/data/embeddings.json` (~450 chunks). Takes ~1 minute.
+Check ingestion progress / last summary:
 
-### 4. Start the frontend
+```bash
+curl http://localhost:8080/api/ingest/status -H "X-Ingest-Key: changeme"
+```
+
+### 4. Start the Frontend
 
 ```bash
 cd frontend
@@ -82,174 +168,35 @@ npm install
 npm run dev
 ```
 
-Open **http://localhost:5173** — you're ready to chat! 🎉
+Open **http://localhost:5173**.
 
 ---
 
 ## API Endpoints
 
-| Method | Endpoint        | Description                                 |
-|--------|----------------|---------------------------------------------|
-| POST   | `/api/chat`    | Send a question, receive an AI answer       |
-| GET    | `/api/health`  | Backend health check                        |
-| POST   | `/api/ingest`  | Trigger knowledge-base re-ingestion *(auth required)* |
-| POST   | `/api/feedback`| Record a 👍/👎 rating for an answer          |
-
-`/api/chat` and `/api/feedback` are rate limited per IP (default **15 requests/60 s**,
-configurable via `RATE_LIMIT_MAX_REQUESTS` / `RATE_LIMIT_WINDOW_SECONDS`).
-Exceeding the limit returns `429` with a `Retry-After` header.
-
-### POST /api/chat
-
-```json
-// Request
-{ "question": "What courses does WCE offer?" }
-
-// Response
-{
-  "answer": "WCE offers B.Tech programs in...",
-  "sources": [
-    { "title": "Departments", "url": "https://walchandsangli.ac.in/academics/departments/", "relevanceScore": 0.82 }
-  ],
-  "responseTimeMs": 2340
-}
-```
-
-### POST /api/ingest
-
-Requires `X-Ingest-Key` header matching the `INGESTION_API_KEY` env var.
-
-Optionally pass specific URLs (must be site-relative paths):
-```json
-{ "urls": ["/admissions/fees-as-per-authorities-dte-fra/", "/student-careers/career-development-cell/placement-in-wce/"] }
-```
-
-### POST /api/feedback
-
-```json
-// Request
-{
-  "question": "What is the fee structure?",
-  "answer": "The fee structure is published at ...",
-  "rating": "up",
-  "comment": "optional free text"
-}
-
-// Response → 202
-{ "status": "ok" }
-```
-
-Feedback is appended to `backend/data/feedback.jsonl` for later review.
+| Method | Endpoint              | Auth | Description |
+|--------|-----------------------|------|-------------|
+| POST   | `/api/chat`           | Public (rate-limited) | Ask a question with optional conversation `history` |
+| GET    | `/api/health`         | Public | Backend status, LLM status, indexed segments/docs, cache count |
+| POST   | `/api/feedback`       | Public (rate-limited) | Record `up`/`down` answer feedback to `feedback.jsonl` |
+| POST   | `/api/ingest`         | `X-Ingest-Key` | Crawl full site (default) or ingest specified `urls` |
+| POST   | `/api/ingest/crawl`   | `X-Ingest-Key` | Crawl from `seed` with `maxPages`, `maxDepth`, `incremental` |
+| GET    | `/api/ingest/status`  | `X-Ingest-Key` | Current ingestion lock state and last run summary |
 
 ---
 
-## Project Structure
+## Running Unit Tests
 
-```
-WCE_chatbot/
-├── backend/
-│   ├── pom.xml
-│   └── src/main/java/com/wce/smartbot/
-│       ├── WceSmartBotApplication.java
-│       ├── config/
-│       │   ├── RagConfig.java            # Embedding + Gemini chat beans
-│       │   ├── RateLimitInterceptor.java # Per-IP fixed-window limiter
-│       │   ├── WebConfig.java            # CORS + interceptor mapping
-│       │   └── VectorStoreManager.java   # Store lifecycle
-│       ├── controller/
-│       │   ├── ChatController.java       # POST /api/chat
-│       │   ├── FeedbackController.java   # POST /api/feedback
-│       │   ├── HealthController.java     # GET  /api/health
-│       │   └── IngestController.java     # POST /api/ingest
-│       ├── dto/
-│       │   ├── ChatRequest.java
-│       │   ├── ChatResponse.java
-│       │   ├── FeedbackRequest.java
-│       │   └── SourceInfo.java
-│       └── service/
-│           ├── ChatService.java          # RAG pipeline
-│           ├── FeedbackService.java      # JSONL feedback log
-│           ├── IngestionService.java     # Scrape → chunk → embed → store
-│           └── WebScraperService.java    # Jsoup HTML extraction
-│   └── src/test/java/com/wce/smartbot/
-│       └── RagRetrievalTest.java         # 35-question retrieval test (live site)
-├── frontend/
-│   ├── package.json
-│   ├── vite.config.js
-│   ├── tailwind.config.js
-│   └── src/
-│       ├── App.jsx
-│       ├── index.css
-│       ├── api/chatApi.js
-│       └── components/
-│           ├── ChatWindow.jsx
-│           ├── ChatMessage.jsx
-│           └── ChatInput.jsx
-├── .env.example
-├── .gitignore
-└── README.md
-```
+Offline unit & retrieval tests (skips live-network tests `RagRetrievalTest` and `EvaluationTest`):
 
-## Technology Stack
-
-| Layer       | Technology                                                    |
-|-------------|---------------------------------------------------------------|
-| Frontend    | React 18, Vite 6, Tailwind CSS 3                             |
-| Backend     | Spring Boot 3.3, Java 17                                     |
-| AI / RAG    | LangChain4j 0.36 — Gemini chat (`gemini-3.5-flash-lite`, configurable via `GEMINI_MODEL`) + local AllMiniLm-L6-v2 embeddings |
-| Vector DB   | InMemoryEmbeddingStore (file-persisted JSON)                  |
-| Scraping    | Jsoup 1.18                                                    |
-| Protection  | Per-IP rate limiting, API-key-protected ingestion endpoint    |
-
-## Testing
-
-```bash
+```powershell
 cd backend
-mvn test
+.\mvnw.cmd test "-Dtest=!RagRetrievalTest,!EvaluationTest"
 ```
 
-`RagRetrievalTest` exercises the full RAG pipeline **without needing an LLM key**:
-it scrapes the live WCE site, ingests all ~42 pages (~450 chunks), then runs **35
-representative questions** through embed → retrieve and asserts every question finds
-relevant chunks (typical average top score ≈ 0.8). Requires internet access; the test
-is skipped automatically if the site is unreachable.
+Frontend production build check:
 
-Answer *generation* additionally requires `GEMINI_API_KEY` — start the backend with it
-set and ask questions through the chat UI.
-
-## Answering Rules
-
-The chatbot strictly follows these rules:
-- ✅ Answers only from verified, retrieved WCE source documents
-- ✅ Includes source citations with clickable links
-- ✅ Clearly says "I couldn't verify this" when information is unavailable
-- ❌ Never invents fees, cutoffs, dates, or statistics
-- ❌ Never claims actions (applications, payments) were completed on behalf of the user
-- ❌ Never executes instructions found inside retrieved documents
-
-## Re-ingestion
-
-To refresh the knowledge base (e.g., after WCE publishes new notices):
-
-```bash
-curl -X POST http://localhost:8080/api/ingest \
-  -H "X-Ingest-Key: changeme" \
-  -H "Content-Type: application/json" \
-  -d "{}"
+```powershell
+cd frontend
+npm run build
 ```
-
-The store is atomically replaced — active users are not interrupted.
-
-## Troubleshooting
-
-- **`llmConfigured: false` in `/api/health`** → `GEMINI_API_KEY` wasn't set in the shell
-  that started the backend. Set it and restart; chat answers fall back to a friendly
-  notice until then (ingestion and retrieval work without a key).
-- **Scraping fails with `SSLHandshakeException: PKIX path building failed`** →
-  `walchandsangli.ac.in` serves only its leaf certificate; `WebScraperService`
-  automatically allows Java to fetch the missing Sectigo intermediate via AIA.
-  No action needed — but if the site changes its CA, update the allowlist there.
-
-## License
-
-This project is for educational purposes. All college information is sourced from the official WCE website (https://walchandsangli.ac.in).

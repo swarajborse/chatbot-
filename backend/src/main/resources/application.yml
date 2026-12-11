@@ -5,10 +5,11 @@ server:
 app:
   gemini:
     api-key: ${GEMINI_API_KEY:}
-    model: ${GEMINI_MODEL:gemini-3.5-flash}
-    temperature: ${GEMINI_TEMPERATURE:0.3}
+    model: ${GEMINI_MODEL:gemini-2.5-flash}
+    temperature: ${GEMINI_TEMPERATURE:0.0}
     top-p: ${GEMINI_TOP_P:0.9}
     max-output-tokens: ${GEMINI_MAX_OUTPUT_TOKENS:2048}
+    timeout-seconds: ${GEMINI_TIMEOUT_SECONDS:45}
 
   cors:
     allowed-origins: ${CORS_ORIGINS:http://localhost:5173}
@@ -17,13 +18,28 @@ app:
     path: ${VECTOR_STORE_PATH:./data/embeddings.json}
 
   rag:
-    max-results: ${RAG_MAX_RESULTS:10}
-    min-score: ${RAG_MIN_SCORE:0.3}
+    max-results: ${RAG_MAX_RESULTS:8}
+    min-score: ${RAG_MIN_SCORE:0.22}
+    dense-pool-size: ${RAG_DENSE_POOL_SIZE:80}
+    max-chunks-per-source: ${RAG_MAX_CHUNKS_PER_SOURCE:3}
+    evidence:
+      min-dense-score: ${RAG_EVIDENCE_MIN_DENSE_SCORE:0.38}
+      min-rrf-score: ${RAG_EVIDENCE_MIN_RRF_SCORE:0.018}
 
   ingestion:
     api-key: ${INGESTION_API_KEY:changeme}
-    chunk-size: ${CHUNK_SIZE:1500}
-    chunk-overlap: ${CHUNK_OVERLAP:200}
+    chunk-size: ${CHUNK_SIZE:800}
+    chunk-overlap: ${CHUNK_OVERLAP:100}
+    default-crawl: ${INGEST_DEFAULT_CRAWL:true}
+    crawl-max-pages: ${CRAWL_MAX_PAGES:500}
+    crawl-max-depth: ${CRAWL_MAX_DEPTH:5}
+    crawl-delay-ms: ${CRAWL_DELAY_MS:250}
+    allowed-hosts: ${CRAWL_ALLOWED_HOSTS:walchandsangli.ac.in,www.walchandsangli.ac.in}
+    cache-path: ${PAGE_CACHE_PATH:./data/page-cache.json}
+    cache-ttl-hours: ${PAGE_CACHE_TTL_HOURS:24}
+    version-path: ${DOCUMENT_VERSION_PATH:./data/document-versions.json}
+    pdf-enabled: ${PDF_ENABLED:true}
+    pdf-max-size-mb: ${PDF_MAX_SIZE_MB:25}
 
   rate-limit:
     max-requests: ${RATE_LIMIT_MAX_REQUESTS:15}
