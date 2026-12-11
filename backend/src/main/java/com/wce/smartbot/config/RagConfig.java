@@ -11,11 +11,11 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import java.time.Duration;
+
 /**
- * Configures the RAG components: the local embedding model and the
- * Gemini chat model. The chat model bean is only created when a
- * non-empty {@code app.gemini.api-key} is configured, so the app
- * still starts (and reports {@code llmConfigured=false}) without one.
+ * Configures the RAG components: local AllMiniLmL6V2 embeddings and the
+ * Google Gemini chat model (created only when {@code app.gemini.api-key} is set).
  */
 @Configuration
 public class RagConfig {
@@ -32,10 +32,11 @@ public class RagConfig {
     @ConditionalOnExpression("'${app.gemini.api-key:}' != ''")
     public ChatLanguageModel chatLanguageModel(
             @Value("${app.gemini.api-key}") String apiKey,
-            @Value("${app.gemini.model}") String model,
-            @Value("${app.gemini.temperature:0.3}") double temperature,
+            @Value("${app.gemini.model:gemini-2.5-flash}") String model,
+            @Value("${app.gemini.temperature:0.0}") double temperature,
             @Value("${app.gemini.top-p:0.9}") double topP,
-            @Value("${app.gemini.max-output-tokens:2048}") int maxOutputTokens) {
+            @Value("${app.gemini.max-output-tokens:2048}") int maxOutputTokens,
+            @Value("${app.gemini.timeout-seconds:45}") int timeoutSeconds) {
 
         log.info("Initializing Google Gemini chat model: {}", model);
         return GoogleAiGeminiChatModel.builder()
@@ -44,6 +45,8 @@ public class RagConfig {
                 .temperature(temperature)
                 .topP(topP)
                 .maxOutputTokens(maxOutputTokens)
+                .timeout(Duration.ofSeconds(Math.max(10, timeoutSeconds)))
+                .maxRetries(1)
                 .build();
     }
 }
