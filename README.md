@@ -1,6 +1,6 @@
-# 🎓 WCE SmartBot
+# 🎓 SmartBot
 
-Official-website-grounded AI chatbot for **Walchand College of Engineering (WCE), Sangli** (`https://walchandsangli.ac.in/`).
+Official-website-grounded AI chatbot  (`https://walchandsangli.ac.in/`).
 Built with **Spring Boot 3 + LangChain4j** (backend) and **React + Vite + Tailwind CSS** (frontend).
 
 ---
